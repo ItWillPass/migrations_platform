@@ -1,0 +1,113 @@
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload
+
+from app.db.session import get_db_session
+from app.db.models import Migration, MigrationStep, Service
+from app.schemas.migrations import MigrationCreate, MigrationRead
+from app.services_layer.nginx_workflow import run_nginx_detect_step
+
+router = APIRouter(prefix="/migrations", tags=["migrations"])
+
+
+@router.post("", response_model=MigrationRead, status_code=status.HTTP_201_CREATED)
+async def create_migration(
+    migration_in: MigrationCreate,
+    db: AsyncSession = Depends(get_db_session),
+):
+    # Проверяем, что source service существует
+    result = await db.execute(
+        select(Service).where(Service.id == migration_in.service_id_source)
+    )
+    source = result.scalar_one_or_none()
+    if source is None:
+        raise HTTPException(status_code=404, detail="Source service not found")
+
+    if migration_in.type == "nginx_blue_green_local":
+        if source.type != "nginx":
+            raise HTTPException(
+                status_code=400,
+                detail="nginx_blue_green_local can be created only for nginx service",
+            )
+
+    # Пока target не используем для локального сценария
+    migration = Migration(
+        type=migration_in.type,
+        service_id_source=migration_in.service_id_source,
+        service_id_target=migration_in.service_id_target,
+        status="planned",
+        description=migration_in.description,
+    )
+    db.add(migration)
+    await db.flush()  # чтобы получить migration.id без коммита
+
+    # Для nginx_blue_green_local создаём базовые шаги workflow
+    if migration_in.type == "nginx_blue_green_local":
+        steps = [
+            ("detect", 1),
+            ("prepare", 2),
+            ("validate", 3),
+            ("cutover", 4),
+            ("cleanup", 5),
+        ]
+        for name, order in steps:
+            step = MigrationStep(
+                migration_id=migration.id,
+                name=name,
+                step_order=order,
+                status="pending",
+            )
+            db.add(step)
+
+    await db.commit()
+    await db.refresh(migration)
+    await db.refresh(migration, attribute_names=["steps"])
+    return migration
+
+
+@router.get("", response_model=List[MigrationRead])
+async def list_migrations(
+    db: AsyncSession = Depends(get_db_session),
+):
+result = await db.execute(
+    select(Migration)
+    .options(selectinload(Migration.steps))
+    .order_by(Migration.id)
+)
+migrations = result.scalars().unique().all()
+return migrations
+
+@router.get("/{migration_id}", response_model=MigrationRead)
+async def get_migration(
+    migration_id: int,
+    db: AsyncSession = Depends(get_db_session),
+):
+    result = await db.execute(
+     select(Migration)
+    .options(selectinload(Migration.steps))
+    .where(Migration.id == migration_id)
+    )
+    migration = result.scalar_one_or_none()
+    if migration is None:
+        raise HTTPException(status_code=404, detail="Migration not found")
+    return migration
+
+@router.post("/{migration_id}/run_detect", status_code=status.HTTP_202_ACCEPTED)
+async def run_detect(
+    migration_id: int,
+    db: AsyncSession = Depends(get_db_session),
+):
+    # В реальной жизни это должен быть background task / worker.
+    # Для MVP - запускаем синхронно в запросе.
+    await run_nginx_detect_step(db, migration_id)
+    # Вернём текущее состояние миграции
+    result = await db.execute(
+        select(Migration).where(Migration.id == migration_id)
+    )
+    migration = result.scalar_one_or_none()
+    if migration is None:
+        raise HTTPException(status_code=404, detail="Migration not found")
+    return migration
